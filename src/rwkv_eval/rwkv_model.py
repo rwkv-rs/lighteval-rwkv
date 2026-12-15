@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import socket
 import ssl
 import time
@@ -32,6 +33,9 @@ import uuid
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from itertools import count
+from random import SystemRandom
+from threading import Condition
 from typing import Any, Sequence
 
 import httpx
@@ -39,10 +43,13 @@ import requests
 from httpx._utils import get_environment_proxies
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
+from urllib3.exceptions import InvalidHeader
+from urllib3.util import Retry
 
 from lighteval.models.endpoints.litellm_model import (
     LiteLLMClient,
     LiteLLMModelConfig,
+    LitellmModelResponse,
     litellm,
 )
 from lighteval.models.model_output import ModelResponse
@@ -54,16 +61,48 @@ from src.rwkv_eval.configs import ModelEndpoint, SamplingConfig
 LOGGER = logging.getLogger(__name__)
 
 
-def _is_retryable_error(error: Exception) -> bool:
-    """Prototype: producer HTTP retries; retry only transient request failures."""
+def _exception_chain(error: Exception):
+    # LiteLLM can wrap both the transport error and the original HTTP headers.
     cause = error
     seen = set()
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
+        yield cause
+        cause = cause.__cause__ or cause.__context__
+
+
+def _transport_error_details(error, api_key):
+    headers = httpx.Headers()
+    detail = str(error)
+    for cause in _exception_chain(error):
+        headers.update(getattr(getattr(cause, "response", None), "headers", {}))
+        if cause_headers := getattr(cause, "headers", None):
+            headers.update(cause_headers)
+        if isinstance(cause, (httpx.TransportError, ConnectionError, TimeoutError)) and str(cause):
+            detail = str(cause)
+    if api_key:
+        detail = detail.replace(api_key, "[REDACTED]")
+    value = headers.get("retry-after", "0")
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_after = Retry().parse_retry_after(value)
+        except InvalidHeader:
+            retry_after = 0.0
+    else:
+        retry_after = max(0.0, seconds) if math.isfinite(seconds) else 0.0
+    gateway_id = headers.get("x-litellm-call-id") or getattr(error, "rwkv_gateway_call_id", None)
+    return gateway_id, retry_after, " ".join(detail.split())[:200]
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    """Prototype: producer HTTP retries; retry only transient request failures."""
+    for cause in _exception_chain(error):
         if isinstance(
             cause,
             (
-                ssl.SSLCertVerificationError,
+                ssl.SSLError,
                 requests.exceptions.SSLError,
                 requests.exceptions.InvalidURL,
                 requests.exceptions.InvalidSchema,
@@ -74,23 +113,27 @@ def _is_retryable_error(error: Exception) -> bool:
             ),
         ):
             return False
-        cause = cause.__cause__ or cause.__context__
     # LiteLLM assigns status 408 to transport timeouts.
     if isinstance(error, litellm.Timeout):
         return True
     status = getattr(getattr(error, "response", None), "status_code", None) or getattr(error, "status_code", None)
+    # An SSE error event arrives as an OpenAI APIError without an HTTP response.
+    if status is None and str(code := getattr(error, "code", None)).isdigit():
+        status = int(code)
     if status is not None:
-        return status == 429 or 500 <= status < 600
+        return status in (408, 429) or 500 <= status < 600
     return isinstance(
         error,
         (
+            ConnectionError,
+            TimeoutError,
             requests.exceptions.ConnectionError,
             requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
             httpx.TimeoutException,
             httpx.NetworkError,
             httpx.RemoteProtocolError,
             litellm.APIConnectionError,
-            litellm.Timeout,
         ),
     )
 
@@ -180,52 +223,169 @@ class RWKVModelConfig(LiteLLMModelConfig):
     maximum_completions: int = 0
 
 
+class _RWKVByteStream(httpx.SyncByteStream):
+    """Like HTTPX BoundSyncStream, scope the deadline to one response."""
+
+    def __init__(self, response, deadline):
+        self._stream = response.stream
+        self._deadline = deadline
+        # HTTPcore snapshots the read timeout once for the entire body.
+        # HTTP/1.x leases a connection exclusively to this response.
+        self._network_stream = response.extensions["network_stream"]
+        self._read = self._network_stream.read
+        self._network_stream.read = self.read
+
+    def read(self, max_bytes, timeout=None):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise httpx.ReadTimeout("RWKV generation exceeded the request deadline")
+        timeout = remaining if timeout is None else min(timeout, remaining)
+        return self._read(max_bytes, timeout=timeout)
+
+    def __iter__(self):
+        return iter(self._stream)
+
+    def close(self):
+        # Restore the original read before HTTPX returns the connection to the pool.
+        if self._network_stream is not None:
+            self._network_stream.__dict__.pop("read", None)
+            self._network_stream = None
+            self._stream.close()
+
+
 class RWKVClient(LiteLLMClient):
     """RWKV requests and rollout persistence, following LiteLLMClient."""
+
+    def __init__(self, config: RWKVModelConfig) -> None:
+        super().__init__(config)
+        self._retry_condition = Condition()
+        self._retry_delay = None
+        self._retry_at = 0.0
+        self._probing = False
+        self._recovered_at = 0.0
+        self._random = SystemRandom()
+
+    def _wait_for_retry(self) -> bool:
+        """One waiter owns both the cooldown timer and the half-open request."""
+        if not self._retry_at:
+            return False
+        with self._retry_condition:
+            self._retry_condition.wait_for(lambda: not self._probing)
+            if not self._retry_at:
+                return False
+            try:
+                self._probing = True
+                while (delay := self._retry_at - time.monotonic()) > 0:
+                    self._retry_condition.wait(delay)
+                return True
+            except BaseException:
+                self._probing = False
+                self._retry_condition.notify()
+                raise
+
+    def _backoff(self, started, probe, retry_after):
+        """Prototype: LiteLLMClient exponential backoff, once per failed probe."""
+        with self._retry_condition:
+            now = time.monotonic()
+            if probe or (not self._retry_at and started >= self._recovered_at):
+                previous = self._retry_delay
+                self._retry_delay = min(
+                    60.0, self.API_RETRY_SLEEP if previous is None else previous * self.API_RETRY_MULTIPLIER
+                )
+                delay = self._random.uniform(self._retry_delay / 2, self._retry_delay)
+                if previous is None and not retry_after:
+                    # An isolated failure delays only that request.
+                    return delay
+                self._retry_at = now + delay
+            # In-flight failures can extend Retry-After, not multiply the backoff.
+            if retry_after:
+                self._retry_at = max(self._retry_at, now + retry_after)
+            return max(0.0, self._retry_at - now)
+
+    def _finish_retry(self, probe, success):
+        with self._retry_condition:
+            if success and (probe or not self._retry_at):
+                self._retry_delay = None
+            if probe:
+                self._probing = False
+                if success:
+                    self._recovered_at = time.monotonic()
+                    self._retry_at = 0.0
+                    self._retry_condition.notify_all()
+                else:
+                    self._retry_condition.notify()
+
+    def _request_with_retry(self, request_type, request_id, request):
+        for attempt in count(1):
+            probe = self._wait_for_retry()
+            started = time.monotonic()
+            success = False
+            try:
+                response = request(attempt, started)
+                success = True
+                return response
+            except Exception as error:
+                error.rwkv_request_error = True
+                error.rwkv_retry_rounds = attempt
+                error.rwkv_retry_exhausted = False
+                if not _is_retryable_error(error):
+                    raise
+                gateway_id, retry_after, detail = _transport_error_details(error, self.api_key)
+                delay = self._backoff(started, probe, retry_after)
+                LOGGER.warning(
+                    "RWKV %s transport failure: model=%s request_id=%s gateway_call_id=%s attempt=%d elapsed=%.2fs error=%s status=%s retry_in=%.2fs detail=%s",
+                    request_type,
+                    self.model,
+                    request_id,
+                    gateway_id,
+                    attempt,
+                    time.monotonic() - started,
+                    type(error).__name__,
+                    getattr(getattr(error, "response", None), "status_code", None)
+                    or getattr(error, "status_code", None),
+                    delay,
+                    detail,
+                )
+                if not self._retry_at:
+                    time.sleep(delay)
+            finally:
+                if probe or (success and self._retry_delay is not None):
+                    self._finish_retry(probe, success)
 
     def _get_concurrent_requests(self):
         """Prototype: Scoreboard manifest requests; use LiteLLM deployment capacities."""
         url = f"{self.base_url.rstrip('/').removesuffix('/v1')}/model/info"
+        request_id = uuid.uuid4().hex
+
+        def request(attempt, started):
+            response = client.get(url, headers={"Authorization": f"Bearer {self.api_key}", "X-Request-ID": request_id})
+            response.raise_for_status()
+            deployments = response.json()["data"]
+            if not isinstance(deployments, list):
+                raise ValueError("LiteLLM model/info data must be a list")
+            capacity = 0
+            for deployment in deployments:
+                if deployment["model_name"] != self.model or deployment.get("model_info", {}).get("blocked"):
+                    continue
+                value = deployment["litellm_params"].get("max_parallel_requests")
+                if value is None:
+                    value = deployment.get("model_info", {}).get("max_parallel_requests")
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"LiteLLM deployment for {self.model} must declare max_parallel_requests")
+                capacity += value
+            if not capacity:
+                raise ValueError(f"LiteLLM has no active deployment capacity for {self.model}")
+            concurrency = (capacity * 105 + 99) // 100
+            LOGGER.info(
+                "RWKV deployment capacity: model=%s capacity=%d concurrency=%d",
+                self.model,
+                capacity,
+                concurrency,
+            )
+            return concurrency
+
         with httpx.Client(verify=get_ssl_configuration(), timeout=30.0, follow_redirects=True) as client:
-            for attempt in range(self.API_MAX_RETRY):
-                try:
-                    response = client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
-                    response.raise_for_status()
-                    deployments = response.json()["data"]
-                    if not isinstance(deployments, list):
-                        raise ValueError("LiteLLM model/info data must be a list")
-                    capacity = 0
-                    for deployment in deployments:
-                        if deployment["model_name"] != self.model or deployment.get("model_info", {}).get("blocked"):
-                            continue
-                        value = deployment["litellm_params"].get("max_parallel_requests")
-                        if value is None:
-                            value = deployment.get("model_info", {}).get("max_parallel_requests")
-                        if type(value) is not int or value <= 0:
-                            raise ValueError(f"LiteLLM deployment for {self.model} must declare max_parallel_requests")
-                        capacity += value
-                    if not capacity:
-                        raise ValueError(f"LiteLLM has no active deployment capacity for {self.model}")
-                    concurrency = (capacity * 105 + 99) // 100
-                    LOGGER.info(
-                        "RWKV deployment capacity: model=%s capacity=%d concurrency=%d",
-                        self.model,
-                        capacity,
-                        concurrency,
-                    )
-                    return concurrency
-                except Exception as error:
-                    retryable = _is_retryable_error(error)
-                    error.rwkv_request_error = True
-                    error.rwkv_retry_rounds = attempt + 1
-                    error.rwkv_retry_exhausted = retryable and attempt + 1 == self.API_MAX_RETRY
-                    if not retryable or error.rwkv_retry_exhausted:
-                        raise
-                    wait_time = min(64, self.API_RETRY_SLEEP * (self.API_RETRY_MULTIPLIER**attempt))
-                    LOGGER.warning(
-                        "RWKV capacity request failed (%s); retrying in %ss", type(error).__name__, wait_time
-                    )
-                    time.sleep(wait_time)
+            return self._request_with_retry("capacity", request_id, request)
 
     @contextmanager
     def _http_client(self):
@@ -268,6 +428,82 @@ class RWKVClient(LiteLLMClient):
                 litellm.client_session = previous_client_session
                 litellm.in_memory_llm_clients_cache = previous_llm_clients_cache
 
+    def _completion(self, kwargs, deadline):
+        response = litellm.completion(**kwargs)
+        if not kwargs.get("stream") or hasattr(response, "choices"):
+            return response
+
+        # LiteLLM 1.83's CustomStreamWrapper drops prompt_text (and can skip
+        # the role-only first chunk). Its underlying OpenAI stream preserves it.
+        stream = getattr(response, "completion_stream", response)
+        raw = getattr(stream, "response", None)
+        hidden = getattr(response, "_hidden_params", {})
+        try:
+            if raw is not None and raw.http_version.startswith("HTTP/1.") and "network_stream" in raw.extensions:
+                raw.stream = _RWKVByteStream(raw, deadline)
+            # OpenAI returns an empty iterator if the gateway ignored stream=True.
+            if raw is not None and raw.headers.get("content-type", "").startswith("application/json"):
+                raw.read()
+                result = LitellmModelResponse(**raw.json())
+            else:
+                result = self._stream_chunk_builder(stream, deadline, kwargs["n"])
+            result._hidden_params.update(hidden)
+            if kwargs["extra_body"].get("return_prompt_text") and self._rendered_prompt(result) is None:
+                raise RuntimeError("RWKV stream is missing its server-rendered prompt_text")
+            return result
+        except Exception as error:
+            error.rwkv_gateway_call_id = (hidden.get("additional_headers") or {}).get("llm_provider-x-litellm-call-id")
+            raise
+        finally:
+            if close := getattr(stream, "close", None):
+                close()
+
+    def _stream_chunk_builder(self, stream, deadline, num_samples):
+        """Fold OpenAI deltas into a LiteLLM response without retaining every chunk."""
+        content = [[] for _ in range(num_samples)]
+        reasoning = [[] for _ in range(num_samples)]
+        finish_reasons = [None] * num_samples
+        prompt_text = usage = response_id = None
+        for chunk in stream:
+            if time.monotonic() >= deadline:
+                raise httpx.ReadTimeout("RWKV generation exceeded the request deadline")
+            if prompt_text is None:
+                prompt_text = getattr(chunk, "prompt_text", None) or getattr(chunk, "rendered_prompt", None)
+            response_id = response_id or getattr(chunk, "id", None)
+            usage = getattr(chunk, "usage", None) or usage
+            for choice in chunk.choices or ():
+                index = getattr(choice, "index", None)
+                if type(index) is not int or not 0 <= index < num_samples:
+                    continue
+                delta = choice.delta
+                if delta.content:
+                    content[index].append(delta.content)
+                thought = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                if thought:
+                    reasoning[index].append(thought)
+                finish_reasons[index] = choice.finish_reason or finish_reasons[index]
+        if "error" in finish_reasons:
+            raise httpx.RemoteProtocolError("RWKV stream returned finish_reason=error")
+        if None in finish_reasons or usage is None:
+            raise httpx.RemoteProtocolError("RWKV stream ended before finish_reason or usage")
+        return LitellmModelResponse(
+            id=response_id,
+            model=self.model,
+            prompt_text=prompt_text,
+            usage=usage,
+            choices=[
+                {
+                    "index": index,
+                    "message": {
+                        "content": "".join(content[index]),
+                        "reasoning_content": "".join(reasoning[index]) or None,
+                    },
+                    "finish_reason": finish_reason,
+                }
+                for index, finish_reason in enumerate(finish_reasons)
+            ],
+        )
+
     def __call_api(self, prompt, return_logits, max_new_tokens, num_samples, stop_sequence, seed_offset=0):
         """Send an RWKV thinking rollout through LiteLLM's managed client."""
         # Thinking requests finish through the backend's stop/EOS protocol.
@@ -294,11 +530,14 @@ class RWKVClient(LiteLLMClient):
         kwargs["cache"] = {"no-store": True}
         if kwargs.get("seed") is not None:
             kwargs["seed"] += seed_offset
-        # Budgets count generated tokens. Preserve the existing read deadline
-        # and align the gateway timeout with the SDK timeout.
         timeout = self.timeout or 14400
-        read_timeout = min(timeout, max(1800, max_new_tokens / 2))
-        kwargs["timeout"] = httpx.Timeout(timeout, connect=30.0, read=read_timeout)
+        if return_logits:
+            read_timeout = min(timeout, max(1800, max_new_tokens / 2))
+            kwargs["timeout"] = httpx.Timeout(timeout, connect=30.0, read=read_timeout)
+        else:
+            kwargs.update(stream=True, stream_options={"include_usage": True})
+            read_timeout = min(timeout, 300.0)
+            kwargs["timeout"] = httpx.Timeout(timeout, connect=min(timeout, 30.0), read=read_timeout)
         kwargs["max_tokens"] = max_new_tokens
         kwargs["max_completion_tokens"] = max_new_tokens
         kwargs["stop"] = stop_sequence
@@ -319,49 +558,28 @@ class RWKVClient(LiteLLMClient):
             stop_sequence,
         )
 
-        for attempt in range(self.API_MAX_RETRY):
-            started = time.monotonic()
-            try:
-                response = litellm.completion(**kwargs)
-                content = response.choices[0].message.content
-                if not content:
-                    LOGGER.info("Response is empty, retrying without caching")
-                    response = litellm.completion(**kwargs)
-                    content = response.choices[0].message.content
-                response._hidden_params["rwkv_prompt_token_count"] = response.usage.prompt_tokens
-                response._hidden_params["rwkv_effective_max_new_tokens"] = max_new_tokens
-                response._hidden_params["rwkv_seed"] = kwargs.get("seed")
-                gateway_id = (response._hidden_params.get("additional_headers") or {}).get(
-                    "llm_provider-x-litellm-call-id"
-                )
-                LOGGER.info(
-                    "RWKV GENERATIVE response: model=%s request_id=%s gateway_call_id=%s elapsed=%.2fs",
-                    self.model,
-                    request_id,
-                    gateway_id,
-                    time.monotonic() - started,
-                )
-                return response
-            except Exception as e:
-                e.rwkv_request_error = True
-                e.rwkv_retry_rounds = attempt + 1
-                e.rwkv_retry_exhausted = _is_retryable_error(e) and attempt + 1 == self.API_MAX_RETRY
-                if not _is_retryable_error(e) or e.rwkv_retry_exhausted:
-                    raise
-                wait_time = min(64, self.API_RETRY_SLEEP * (self.API_RETRY_MULTIPLIER**attempt))
-                headers = getattr(getattr(e, "response", None), "headers", {}) or {}
-                LOGGER.warning(
-                    "RWKV GENERATIVE transport failure: model=%s request_id=%s gateway_call_id=%s attempt=%d elapsed=%.2fs error=%s status=%s retry_in=%s",
-                    self.model,
-                    request_id,
-                    headers.get("x-litellm-call-id"),
-                    attempt + 1,
-                    time.monotonic() - started,
-                    type(e).__name__,
-                    getattr(e, "status_code", None),
-                    wait_time,
-                )
-                time.sleep(wait_time)
+        def request(attempt, started):
+            response = self._completion(kwargs, started + timeout)
+            response._hidden_params["rwkv_prompt_token_count"] = response.usage.prompt_tokens
+            response._hidden_params["rwkv_effective_max_new_tokens"] = max_new_tokens
+            response._hidden_params["rwkv_seed"] = kwargs.get("seed")
+            gateway_id = (response._hidden_params.get("additional_headers") or {}).get(
+                "llm_provider-x-litellm-call-id"
+            )
+            LOGGER.info(
+                "RWKV GENERATIVE response: model=%s request_id=%s gateway_call_id=%s elapsed=%.2fs",
+                self.model,
+                request_id,
+                gateway_id,
+                time.monotonic() - started,
+            )
+            return response
+
+        response = self._request_with_retry("GENERATIVE", request_id, request)
+        if not response.choices[0].message.content:
+            LOGGER.info("Response is empty, retrying without caching")
+            response = self._request_with_retry("GENERATIVE", request_id, request)
+        return response
 
     def greedy_until(
         self,
@@ -377,8 +595,9 @@ class RWKVClient(LiteLLMClient):
         return super().greedy_until(docs)
 
     @staticmethod
-    def _generation_response(response, context):
-        """Prototype: greedy_until's native response conversion."""
+    def _rendered_prompt(response):
+        if isinstance(prompt_text := getattr(response, "prompt_text", None), str):
+            return prompt_text
         candidates: list[Any] = [response]
         if callable(model_dump := getattr(response, "model_dump", None)):
             dumped = model_dump()
@@ -387,7 +606,7 @@ class RWKVClient(LiteLLMClient):
         hidden = getattr(response, "_hidden_params", {})
         if isinstance(hidden, dict):
             candidates.append(hidden)
-        rendered_prompt = next(
+        return next(
             (
                 value
                 for candidate in candidates
@@ -399,6 +618,12 @@ class RWKVClient(LiteLLMClient):
             ),
             None,
         )
+
+    @staticmethod
+    def _generation_response(response, context):
+        """Prototype: greedy_until's native response conversion."""
+        rendered_prompt = RWKVClient._rendered_prompt(response)
+        hidden = getattr(response, "_hidden_params", {})
         effective_budget = hidden.get("rwkv_effective_max_new_tokens")
         if effective_budget is not None and rendered_prompt is None:
             raise RuntimeError("RWKV generation is missing its captured server-rendered prompt")
@@ -537,48 +762,33 @@ class RWKVClient(LiteLLMClient):
             "prompt_logprobs": 0,
             "return_token_ids": True,
         }
-        # Prototype: __call_api; use the same bounded transient-error policy.
-        for attempt in range(6):
-            started = time.monotonic()
-            try:
-                response = (session or requests).post(
-                    request_url,
-                    headers=request_headers,
-                    json=request_body,
-                    timeout=300.0,
-                )
-                elapsed = time.monotonic() - started
-                if response.status_code >= 500 or elapsed >= 30:
-                    LOGGER.warning(
-                        "RWKV LOGPROBS response: model=%s request_id=%s gateway_call_id=%s attempt=%d elapsed=%.2fs status=%d",
-                        self.model,
-                        request_id,
-                        response.headers.get("x-litellm-call-id"),
-                        attempt + 1,
-                        elapsed,
-                        response.status_code,
-                    )
-                response.raise_for_status()
-                payload = response.json()
-                choices = payload.get("choices")
-                if not isinstance(choices, list) or not all(isinstance(choice, dict) for choice in choices):
-                    raise RuntimeError("RWKV prompt_logprobs response did not contain choices")
-                return choices
-            except Exception as error:
-                error.rwkv_request_error = True
-                error.rwkv_retry_rounds = attempt + 1
-                error.rwkv_retry_exhausted = _is_retryable_error(error) and attempt == 5
-                if not _is_retryable_error(error) or error.rwkv_retry_exhausted:
-                    raise
+
+        def request(attempt, started):
+            response = (session or requests).post(
+                request_url,
+                headers=request_headers,
+                json=request_body,
+                timeout=300.0,
+            )
+            elapsed = time.monotonic() - started
+            if response.status_code >= 500 or elapsed >= 30:
                 LOGGER.warning(
-                    "RWKV LOGPROBS transport failure: model=%s request_id=%s attempt=%d elapsed=%.2fs error=%s",
+                    "RWKV LOGPROBS response: model=%s request_id=%s gateway_call_id=%s attempt=%d elapsed=%.2fs status=%d",
                     self.model,
                     request_id,
-                    attempt + 1,
-                    time.monotonic() - started,
-                    type(error).__name__,
+                    response.headers.get("x-litellm-call-id"),
+                    attempt,
+                    elapsed,
+                    response.status_code,
                 )
-                time.sleep(min(2**attempt, 16))
+            response.raise_for_status()
+            payload = response.json()
+            choices = payload.get("choices")
+            if not isinstance(choices, list) or not all(isinstance(choice, dict) for choice in choices):
+                raise RuntimeError("RWKV prompt_logprobs response did not contain choices")
+            return choices
+
+        return self._request_with_retry("LOGPROBS", request_id, request)
 
     @staticmethod
     def _candidate_logprob(choice: dict[str, Any], prefix_token_ids: list[int]) -> float:
